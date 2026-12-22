@@ -1139,19 +1139,10 @@ apply_sign(u64 v, i32 neg) {
     return (i64)((v ^ mask) - mask);
 }
 
-static force_inline i64
-scan_int(const char *s, size_t cap, size_t *end, i32 strict, u64 hi) {
-    size_t e;
-    signmag sm = scan_mag(s, cap, &e);
-    if (end) {
-        *end = e;
-    }
-    if (strict && e != cap) {
-        return 0;
-    }
-    u64 lim = hi + (u64)sm.neg;
-    u64 v = sm.mag > lim ? lim : sm.mag;
-    return apply_sign(v, sm.neg);
+static i64
+clamp_int(u64 v, i32 neg, u64 hi) {
+    u64 lim = hi + (u64)neg;
+    return apply_sign(v > lim ? lim : v, neg);
 }
 
 static force_inline u64
@@ -1175,12 +1166,12 @@ scan_uint_any(const char *s, size_t cap, size_t *end, u64 hi) {
 
 static no_inline i64
 scan_int_any(const char *s, size_t cap, size_t *end, u64 hi) {
-    return scan_int(s, cap, end, 0, hi);
-}
-
-static no_inline i64
-to_int(const char *s, size_t n, u64 hi) {
-    return scan_int(s, n, NULL, 1, hi);
+    size_t e;
+    signmag sm = scan_mag(s, cap, &e);
+    if (end) {
+        *end = e;
+    }
+    return clamp_int(sm.mag, sm.neg, hi);
 }
 
 static no_inline i32
@@ -1210,6 +1201,61 @@ small_int(const char *s, i32 neg) {
         s++;
     }
     return *s ? 0 : (i32)apply_sign((u64)v, neg);
+}
+
+static no_inline i64
+long_int(const char *s, size_t n, i32 neg, u64 hi) {
+    while (unlikely(n > POW10_U64_MAX) && *s == '0') {
+        size_t skip = get_word(s) == 0x3030303030303030ull ? 8 : 1;
+        s += skip;
+        n -= skip;
+    }
+    i32 overflow = n > POW10_U64_MAX;
+    u64 v = 0;
+    do {
+        u64 part;
+        if (digits8(s, &part) != 8) {
+            return 0;
+        }
+        v = v * 100000000 + part;
+        s += 8;
+        n -= 8;
+    } while (n >= 8);
+    while (n >= 2) {
+        u32 a = (u32)(s[0] - '0');
+        u32 b = (u32)(s[1] - '0');
+        if (a > 9 || b > 9) {
+            return 0;
+        }
+        v = v * 100 + (10 * a + b);
+        s += 2;
+        n -= 2;
+    }
+    if (n) {
+        u32 d = (u32)(*s - '0');
+        if (d > 9) {
+            return 0;
+        }
+        v = v * 10 + d;
+    }
+    return clamp_int(overflow ? UINT64_MAX : v, neg, hi);
+}
+
+static force_inline i64
+parse_int(const char *s, size_t n, i32 neg, u64 hi) {
+    size_t start = (*s == '+') | neg;
+    n -= start;
+    s += start;
+    if (n <= 8) {
+        u64 v;
+        return (size_t)digits(s, n, &v) == n ? apply_sign(v, neg) : 0;
+    }
+    return long_int(s, n, neg, hi);
+}
+
+static no_inline i64
+to_int(const char *s, size_t n, u64 hi) {
+    return parse_int(s, n, *s == '-', hi);
 }
 
 static i32
@@ -1302,7 +1348,10 @@ scan_u32(const char *s, size_t n, size_t *consumed) {
 
 u32
 to_u32(const char *s) {
-    return (u32)scan_uint(s, strlen(s), NULL, 1, UINT32_MAX);
+    if (unlikely(*s == '-')) {
+        return 0;
+    }
+    return (u32)parse_int(s, strlen(s), 0, UINT32_MAX);
 }
 
 b32
