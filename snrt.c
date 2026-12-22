@@ -240,11 +240,9 @@ bn_mul_pow5(bn *b, i32 q) {
     }
 }
 
-// The quotient fits in p + 3 bits. Keep any nonzero remainder in bit 0.
 static u64
 div_odd(bn *n, bn *d) {
     if (d->n == 1) {
-        // The remainder fits in one limb, so comparing low limbs suffices.
         u64 q = div128(n->n > 1 ? n->d[1] : 0, n->d[0], d->d[0]);
         return q | (q * d->d[0] != n->d[0]);
     }
@@ -322,14 +320,11 @@ mul_shift(u64 m, const u64 *mul, i32 j) {
     return sh ? ((s >> sh) | (t << (64 - sh))) : s;
 }
 
-// Scale M * 10^s by 2^k. The low bit also records any discarded bits.
-// Shift the divisor before division so even long decimals need one quotient limb.
 static no_inline u64
 scale_slow(bn *M, i32 k, i32 s) {
     i32 sh = k + s;
     if (s >= 0) {
         bn_mul_pow5(M, s);
-        // Here M or 5^s already needed more than one limb.
         return shr_odd(M, -sh);
     }
     bn p;
@@ -365,10 +360,6 @@ scale(bn *M, i32 k, i32 s) {
         }
         return (p.lo >> r) | (p.hi << (64 - r)) | ((p.lo << (64 - r)) != 0);
     }
-
-    // Compute one fewer bit and use the next 64 bits to detect a possible
-    // integer boundary. A 125-bit multiplier and at most 55 result bits
-    // leave more than 64 accurate fractional bits (j >= 71).
     const u64 *mul;
     i32 j;
     if (s >= 0) {
@@ -396,8 +387,6 @@ scale(bn *M, i32 k, i32 s) {
         f = (a.lo >> r) | (mid << (64 - r));
     }
     if (unlikely(f == 0 || f == UINT64_MAX)) {
-        // With an unshifted one-limb denominator, distinct fractions are
-        // at least 1/5^27 apart. The reciprocal is rounded upwards.
         if (!f && s < 0 && s >= -POW5_U64_MAX && k + s >= 1) {
             return v << 1;
         }
@@ -682,7 +671,6 @@ typedef struct {
 static i32
 digits8(const char *s, u64 *out) {
     u64 x = get_word(s) ^ 0x3030303030303030ull;
-    // A valid byte is 0..9, so no carry can precede the first bad byte.
     u64 bad = (x | (x + 0x0606060606060606ull)) & 0xF0F0F0F0F0F0F0F0ull;
     i32 p = 8;
     if (bad) {
@@ -889,15 +877,11 @@ parse_float(const char *s, size_t cap, size_t *end, i32 strict, i32 ebits,
     if (E < 1 - bias) {
         E = 1 - bias;
     }
-    // The sum of the two floored logs can be one low. Keep a guard
-    // and a sticky bit through normalization, then round once to even.
     u64 v = scale(&M, sbits + 2 - E, num.q) | num.sticky;
     i32 up = (i32)(v >> (sbits + 3));
     v = (v >> up) | (v & 1);
     E += up;
     u64 m = (v + 1 + ((v >> 2) & 1)) >> 2;
-    // At the minimum exponent the base is zero, so m also encodes
-    // subnormals directly. Addition lets a rounding carry advance E.
     u64 bits = ((u64)(E + bias - 1) << sbits) + m;
     u64 limit = overflow_bits(0, ebits, sbits, kind);
     return signb | (bits > limit ? limit : bits);
@@ -1033,7 +1017,6 @@ to_bf16(const char *s) {
                              BF16_BIAS, FMT_IEEE);
 }
 
-// Keep the tiny table lookups within a single instruction cache line.
 #if __has_attribute(aligned)
 #define word_align __attribute__((aligned(32)))
 #else
@@ -1150,6 +1133,12 @@ fmt_i64(i64 v, char *out) {
     fmt_u64(mag_u64(v), out + neg);
 }
 
+static i64
+apply_sign(u64 v, i32 neg) {
+    u64 mask = 0 - (u64)neg;
+    return (i64)((v ^ mask) - mask);
+}
+
 static force_inline i64
 scan_int(const char *s, size_t cap, size_t *end, i32 strict, u64 hi) {
     size_t e;
@@ -1162,7 +1151,7 @@ scan_int(const char *s, size_t cap, size_t *end, i32 strict, u64 hi) {
     }
     u64 lim = hi + (u64)sm.neg;
     u64 v = sm.mag > lim ? lim : sm.mag;
-    return sm.neg ? (i64)((u64)0 - v) : (i64)v;
+    return apply_sign(v, sm.neg);
 }
 
 static force_inline u64
@@ -1189,6 +1178,48 @@ scan_int_any(const char *s, size_t cap, size_t *end, u64 hi) {
     return scan_int(s, cap, end, 0, hi);
 }
 
+static no_inline i64
+to_int(const char *s, size_t n, u64 hi) {
+    return scan_int(s, n, NULL, 1, hi);
+}
+
+static no_inline i32
+small_int(const char *s, i32 neg) {
+    if (*s == '0') {
+        s++;
+        while (s[0] == '0' && s[1] == '0') {
+            s += 2;
+        }
+    }
+    i32 v = 0;
+    for (i32 i = 0; i < 4; i++) {
+        u32 a = (u32)(*s - '0');
+        if (a > 9) {
+            break;
+        }
+        s++;
+        u32 b = (u32)(*s - '0');
+        if (b > 9) {
+            v = v * 10 + (i32)a;
+            break;
+        }
+        v = v * 100 + (i32)(10 * a + b);
+        s++;
+    }
+    while ((u32)(*s - '0') <= 9) {
+        s++;
+    }
+    return *s ? 0 : (i32)apply_sign((u64)v, neg);
+}
+
+static i32
+to_small(const char *s, i32 lo, i32 hi) {
+    i32 neg = (lo != 0) & (*s == '-');
+    s += (*s == '+') | neg;
+    i32 v = small_int(s, neg);
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
 b32
 from_u8(u8 v) {
     b32 r;
@@ -1203,7 +1234,7 @@ scan_u8(const char *s, size_t n, size_t *consumed) {
 
 u8
 to_u8(const char *s) {
-    return (u8)scan_uint(s, strlen(s), NULL, 1, UINT8_MAX);
+    return (u8)to_small(s, 0, UINT8_MAX);
 }
 
 b32
@@ -1220,7 +1251,7 @@ scan_i8(const char *s, size_t n, size_t *consumed) {
 
 i8
 to_i8(const char *s) {
-    return (i8)scan_int(s, strlen(s), NULL, 1, INT8_MAX);
+    return (i8)to_small(s, INT8_MIN, INT8_MAX);
 }
 
 b32
@@ -1237,7 +1268,7 @@ scan_u16(const char *s, size_t n, size_t *consumed) {
 
 u16
 to_u16(const char *s) {
-    return (u16)scan_uint(s, strlen(s), NULL, 1, UINT16_MAX);
+    return (u16)to_small(s, 0, UINT16_MAX);
 }
 
 b32
@@ -1254,7 +1285,7 @@ scan_i16(const char *s, size_t n, size_t *consumed) {
 
 i16
 to_i16(const char *s) {
-    return (i16)scan_int(s, strlen(s), NULL, 1, INT16_MAX);
+    return (i16)to_small(s, INT16_MIN, INT16_MAX);
 }
 
 b32
@@ -1288,7 +1319,7 @@ scan_i32(const char *s, size_t n, size_t *consumed) {
 
 i32
 to_i32(const char *s) {
-    return (i32)scan_int(s, strlen(s), NULL, 1, INT32_MAX);
+    return (i32)to_int(s, strlen(s), INT32_MAX);
 }
 
 b32
@@ -1322,5 +1353,5 @@ scan_i64(const char *s, size_t n, size_t *consumed) {
 
 i64
 to_i64(const char *s) {
-    return scan_int(s, strlen(s), NULL, 1, INT64_MAX);
+    return to_int(s, strlen(s), INT64_MAX);
 }
