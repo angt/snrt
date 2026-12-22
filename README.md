@@ -13,10 +13,10 @@ back to the same bits. Print and parse are exact inverses.
 
 It covers the types an LLM actually carries: f64, f32, f16, bf16, the
 fp8 formats e5m2 and e4m3, the fp4 format e2m1, and the plain integers.
-libc cannot print f16, bf16 or fp8 at all. The usual workaround (widen
-to double and print that) is both slow and wrong: the widened double
-rounds twice and prints its own digits (`0.0999755859375` where the
-half's own shortest text is `0.1`).
+Widening a half to double preserves its value, but the shortest text for
+that double can be much longer (`0.0999755859375` for the half whose own
+shortest text is `0.1`). Parsing through a wider type can also round
+twice.
 
 ## Use
 
@@ -65,9 +65,10 @@ all, so a real `0` is never confused with garbage. `to_T` is `scan_T`
 over a whole string: it reads zero unless the string is exactly one
 numeral.
 
-By default, short names are used (`f32`, `b32`, `to_f32`, `from_f32`)
-with a longer version prefixed by `snrt_`. Define `SNRT_NO_SHORT_NAMES`
-before the include to keep only the `snrt_` names.
+Including `snrt.c` provides both the short names (`f32`, `b32`,
+`to_f32`, `from_f32`) and their `snrt_` equivalents. To keep only the
+prefixed names in your code, define `SNRT_NO_SHORT_NAMES` before
+including `snrt.h` and compile `snrt.c` separately.
 
 ## Types
 
@@ -106,11 +107,13 @@ floats take and return raw bits.
   saturates exactly at the type bounds (or becomes infinity where the
   format has one).
 
-- **The size is exact.** One buffer, `char b[32]`, holds the worst
-  case text of every type plus a `\0`.
+- **One buffer.** A `char b[32]` holds every result including its
+  terminating `\0`. Only the string through that terminator is defined.
 
-- **Spelling.** Shortest digits, then the shorter of fixed and
-  scientific notation, ties to fixed. The scientific form keeps one
-  digit before the point and the exponent sign only when negative;
-  shorter unnormalized spellings like `1234e7` are refused: `0.1`,
-  `100`, `-0`, `65504`, `1e21`, `5.96046e-8`.
+- **Spelling.** Choose the shortest significand, then the shorter of
+  fixed and scientific notation, with ties going to fixed. The FP8
+  tables minimize the length of the resulting text first. For example,
+  both print `96` even though `100` also rounds back to that value.
+  Scientific notation has one digit before the point and a sign only for
+  negative exponents. Examples include `0.1`, `100`, `-0`, `1e21` and
+  `6e-8`. The parser also accepts forms such as `1234e7`.

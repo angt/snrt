@@ -4,7 +4,10 @@ tests: tests/roundtrip tests/parse
 	./tests/roundtrip
 	./tests/parse
 
-tests/roundtrip tests/parse: snrt.c snrt.h consts.h
+tests/%: tests/%.c snrt.c snrt.h consts.h
+	$(LINK.c) $< $(LDLIBS) -o $@
+
+gen_consts: LDLIBS += -lm
 
 consts.h: gen_consts
 	./gen_consts

@@ -67,11 +67,6 @@ typedef struct {
     u64 lo;
 } wide;
 
-typedef struct {
-    u64 q;
-    u64 r;
-} qr;
-
 #if SNRT_HAS_U128
 
 typedef __uint128_t u128;
@@ -146,56 +141,6 @@ pow5bits(i32 e) {
     return (i32)((u64)e * LOG2_5_Q19 >> 19) + 1;
 }
 
-static inline qr
-div5(u64 hi, u64 lo, i32 c) {
-    u64 vl = pow5_recip[c][0], vh = pow5_recip[c][1];
-    wide p0 = mul64(lo, vl);
-    wide p1 = mul64(lo, vh);
-    wide p2 = mul64(hi, vl);
-    wide p3 = mul64(hi, vh);
-    u64 T[4];
-    T[0] = p0.lo;
-    u64 s = p0.hi + p1.lo;
-    u64 cy = s < p0.hi;
-    s += p2.lo;
-    cy += s < p2.lo;
-    T[1] = s;
-    s = p1.hi + p2.hi;
-    u64 cy2 = s < p1.hi;
-    s += p3.lo;
-    cy2 += s < p3.lo;
-    s += cy;
-    cy2 += s < cy;
-    T[2] = s;
-    T[3] = p3.hi + cy2;
-    i32 kt = pow5bits(c) + 124;
-    i32 w = kt / 64, f = kt % 64;
-    u64 q = T[w] >> f;
-    u64 over;
-    if (likely(f)) {
-        q |= T[w + 1] << (64 - f);
-        over = T[w + 1] >> f;
-    } else {
-        over = T[w + 1];
-    }
-    for (i32 i = w + 2; i < (i32)COUNT(T); i++) {
-        over |= T[i];
-    }
-    if (unlikely(over)) {
-        q = UINT64_MAX;
-    }
-    u64 d = pow5_u64[c];
-    wide prod = mul64(q, d);
-    u64 rl = lo - prod.lo;
-    u64 rh = hi - prod.hi - (lo < prod.lo);
-    if (unlikely(rh)) {
-        q--;
-        rl += d;
-    }
-    qr out = { q, rl };
-    return out;
-}
-
 enum { BN_LIMBS = 64 };
 
 typedef struct {
@@ -204,101 +149,23 @@ typedef struct {
 } bn;
 
 static void
-bn_zero(bn *b) {
-    b->n = 0;
-}
-
-static void
-bn_u64(bn *b, u64 v) {
-    b->d[0] = v;
-    b->n = v ? 1 : 0;
-}
-
-static void
 bn_norm(bn *b) {
     while (b->n && !b->d[b->n - 1]) {
         b->n--;
     }
 }
 
-static i32
-bn_is_zero(const bn *b) {
-    return !b->n;
-}
-
-static u64
-bn_to_u64(const bn *b) {
-    if (b->n > 1) {
-        return UINT64_MAX;
-    }
-    return b->n == 1 ? b->d[0] : 0;
-}
-
 static void
-bn_mul_u64(bn *b, u64 v) {
-    if (unlikely(!v || !b->n)) {
-        bn_zero(b);
-        return;
-    }
-    u64 carry = 0;
+bn_mul_add(bn *b, u64 v, u64 carry) {
     for (i32 i = 0; i < b->n; i++) {
         wide p = mul64(b->d[i], v);
         u64 lo = p.lo + carry;
-        u64 hi = p.hi + (lo < carry);
+        carry = p.hi + (lo < carry);
         b->d[i] = lo;
-        carry = hi;
     }
     if (carry) {
         b->d[b->n++] = carry;
     }
-}
-
-static u64
-bn_ripple(bn *a, i32 i, u64 carry) {
-    for (; carry && i < a->n; i++) {
-        u64 s = a->d[i] + carry;
-        carry = s < carry;
-        a->d[i] = s;
-    }
-    return carry;
-}
-
-static void
-bn_add_u64(bn *a, u64 v) {
-    u64 carry = bn_ripple(a, 0, v);
-    if (carry) {
-        a->d[a->n++] = carry;
-    }
-}
-
-static void
-bn_add(bn *a, const bn *b) {
-    i32 m = a->n < b->n ? a->n : b->n;
-    u64 carry = 0;
-    for (i32 i = 0; i < m; i++) {
-        u64 s = a->d[i] + b->d[i];
-        u64 c = s < b->d[i];
-        s += carry;
-        c += s < carry;
-        a->d[i] = s;
-        carry = c;
-    }
-    for (i32 i = m; i < b->n; i++) {
-        a->d[i] = b->d[i];
-    }
-    if (a->n < b->n) {
-        a->n = b->n;
-    }
-    carry = bn_ripple(a, m, carry);
-    if (carry) {
-        a->d[a->n++] = carry;
-    }
-}
-
-static void
-bn_mul_add(bn *m, u64 p, u64 v) {
-    bn_mul_u64(m, p);
-    bn_add_u64(m, v);
 }
 
 static void
@@ -344,34 +211,6 @@ bn_shl(bn *b, i32 s) {
     }
 }
 
-static void
-bn_shr(bn *b, i32 s) {
-    if (unlikely(!b->n || !s)) {
-        return;
-    }
-    i32 w = s / 64, f = s % 64;
-    if (w >= b->n) {
-        bn_zero(b);
-        return;
-    }
-    i32 n = b->n - w;
-    for (i32 i = 0; i < n; i++) {
-        u64 x = b->d[i + w];
-        if (likely(f)) {
-            x >>= f;
-            if (likely(i + w + 1 < b->n)) {
-                x |= b->d[i + w + 1] << (64 - f);
-            }
-        }
-        b->d[i] = x;
-    }
-    for (i32 i = n; i < b->n; i++) {
-        b->d[i] = 0;
-    }
-    b->n = n;
-    bn_norm(b);
-}
-
 static i32
 bn_cmp(const bn *a, const bn *b) {
     if (a->n != b->n) {
@@ -387,301 +226,62 @@ bn_cmp(const bn *a, const bn *b) {
 
 static i32
 bn_bitlen(const bn *b) {
-    if (!b->n) {
-        return 0;
-    }
     return (b->n - 1) * 64 + u64_bitlen(b->d[b->n - 1]);
 }
 
 static void
-bn_mul_limbs(bn *b, const u64 *m, i32 mn) {
-    if (unlikely(!mn || !b->n)) {
-        bn_zero(b);
-        return;
+bn_mul_pow5(bn *b, i32 q) {
+    while (q > POW5_U64_MAX) {
+        bn_mul_add(b, pow5_u64[POW5_U64_MAX], 0);
+        q -= POW5_U64_MAX;
     }
-
-    if (b->n == 1) {
-        u64 x = b->d[0], carry = 0;
-        i32 i = 0;
-        for (; i < mn; i++) {
-            wide p = mul64(m[i], x);
-            u64 lo = p.lo + carry;
-            u64 hi = p.hi + (lo < carry);
-            b->d[i] = lo;
-            carry = hi;
-        }
-        if (carry) {
-            b->d[i++] = carry;
-        }
-        b->n = i;
-        bn_norm(b);
-        return;
-    }
-
-    bn r = {0};
-    for (i32 i = 0; i < mn; i++) {
-        if (!m[i]) {
-            continue;
-        }
-        u64 carry = 0;
-        for (i32 j = 0; j < b->n; j++) {
-            wide p = mul64(m[i], b->d[j]);
-            u64 t = r.d[i + j] + p.lo;
-            u64 c = t < p.lo;
-            t += carry;
-            if (t < carry) {
-                c++;
-            }
-            r.d[i + j] = t;
-            carry = p.hi + c;
-        }
-        i32 k = i + b->n;
-        while (carry) {
-            u64 t = r.d[k] + carry;
-            carry = t < carry;
-            r.d[k] = t;
-            k++;
-        }
-    }
-    r.n = b->n + mn + 1;
-    bn_norm(&r);
-    *b = r;
-}
-
-typedef struct {
-    bn p;
-    i32 q;  // exponent of p, -1 while empty
-} pow5_cache;
-
-static const bn *
-pow5_at(pow5_cache *c, i32 q) {
-    if (c->q != q) {
-        i32 top = q > POW5_ROW_MAX ? POW5_ROW_MAX : q;
-        const u64 *m = pow5_limbs + pow5_off[top];
-        i32 n = (i32)(pow5_off[top + 1] - pow5_off[top]);
-        for (i32 i = 0; i < n; i++) {
-            c->p.d[i] = m[i];
-        }
-        c->p.n = n;
-        for (i32 t = q - top; t > 0;) {
-            i32 k = t > POW5_U64_MAX ? POW5_U64_MAX : t;
-            bn_mul_u64(&c->p, pow5_u64[k]);
-            t -= k;
-        }
-        c->q = q;
-    }
-    return &c->p;
-}
-
-enum { DIVMOD_CHUNKS = (POW5_T_MAX + POW5_U64_MAX - 1) / POW5_U64_MAX };
-
-static void
-divmod_pow5_chunks(const bn *n, i32 t, bn *q, bn *r) {
-    u64 rem[DIVMOD_CHUNKS];
-    i32 cs[DIVMOD_CHUNKS];
-    i32 k = 0;
-    *q = *n;
-    while (t > 0) {
-        i32 c = t > POW5_U64_MAX ? POW5_U64_MAX : t;
-        u64 rr = 0;
-        for (i32 i = q->n - 1; i >= 0; i--) {
-            qr d = div5(rr, q->d[i], c);
-            q->d[i] = d.q;
-            rr = d.r;
-        }
-        bn_norm(q);
-        rem[k] = rr;
-        cs[k] = c;
-        k++;
-        t -= c;
-    }
-    bn_zero(r);
-    for (i32 i = k - 1; i >= 0; i--) {
-        bn_mul_u64(r, pow5_u64[cs[i]]);
-        bn_add_u64(r, rem[i]);
+    if (q) {
+        bn_mul_add(b, pow5_u64[q], 0);
     }
 }
 
-static void
-divmod_pow5(const bn *n, i32 t, const bn *d, bn *q, bn *r) {
-    if (unlikely(!t)) {
-        *q = *n;
-        bn_zero(r);
-        return;
+// The quotient fits in p + 3 bits. Keep any nonzero remainder in bit 0.
+static u64
+div_odd(bn *n, bn *d) {
+    if (d->n == 1) {
+        // The remainder fits in one limb, so comparing low limbs suffices.
+        u64 q = div128(n->n > 1 ? n->d[1] : 0, n->d[0], d->d[0]);
+        return q | (q * d->d[0] != n->d[0]);
     }
     if (bn_cmp(n, d) < 0) {
-        bn_u64(q, 0);
-        *r = *n;
-        return;
-    }
-    bn d64 = *d;
-    bn_shl(&d64, 64);
-    if (unlikely(bn_cmp(n, &d64) >= 0)) {
-        divmod_pow5_chunks(n, t, q, r);
-        return;
+        return 1;
     }
     i32 lz = 64 - u64_bitlen(d->d[d->n - 1]);
-    bn dn = *d, nn = *n;
-    bn_shl(&dn, lz);
-    bn_shl(&nn, lz);
-    u64 hi = nn.n > dn.n ? nn.d[dn.n] : 0;
-    u64 lo = nn.d[dn.n - 1];
-    u64 qhat;
-    if (hi >= dn.d[dn.n - 1]) {
-        qhat = UINT64_MAX;
-    } else {
-        qhat = div128(hi, lo, dn.d[dn.n - 1]);
+    bn_shl(d, lz);
+    bn_shl(n, lz);
+    u64 hi = n->n > d->n ? n->d[d->n] : 0;
+    u64 lo = n->d[d->n - 1];
+    u64 q = div128(hi, lo, d->d[d->n - 1]);
+    bn prod = *d;
+    bn_mul_add(&prod, q, 0);
+    i32 cmp;
+    while ((cmp = bn_cmp(&prod, n)) > 0) {
+        bn_sub(&prod, d);
+        q--;
     }
-    bn prod = dn;
-    bn_mul_u64(&prod, qhat);
-    while (bn_cmp(&prod, &nn) > 0) {
-        bn_sub(&prod, &dn);
-        qhat--;
-    }
-    bn_sub(&nn, &prod);
-    bn_u64(q, qhat);
-    if (likely(lz)) {
-        bn_shr(&nn, lz);
-    }
-    *r = nn;
+    return q | (cmp != 0);
 }
 
-typedef enum {
-    FRAC_ZERO,      // 0
-    FRAC_UNDER_Q,   // (0, 1/4)
-    FRAC_Q,         // 1/4
-    FRAC_OVER_Q,    // (1/4, 1/2)
-    FRAC_HALF,      // 1/2
-    FRAC_UNDER_TQ,  // (1/2, 3/4)
-    FRAC_TQ,        // 3/4
-    FRAC_OVER_TQ    // (3/4, 1)
-} frac_kind;
-
-typedef struct {
-    u64 v;
-    frac_kind frac;
-} scaled;
-
-static scaled
-bn_shr_frac(const bn *b, i32 rsh) {
-    i32 b1 = 0, b2 = 0, rest = 0;
-    if (rsh >= 2) {
-        i32 w2 = (rsh - 2) / 64, f2 = (rsh - 2) % 64;
-        for (i32 i = 0; i < w2 && i < b->n; i++) {
-            if (b->d[i]) {
-                rest = 1;
-            }
-        }
-        if (w2 < b->n) {
-            u64 x = b->d[w2];
-            b2 = (i32)((x >> f2) & 1);
-            if (f2 && (x & ((1ull << f2) - 1))) {
-                rest = 1;
-            }
-        }
+static u64
+shr_odd(const bn *b, i32 shift) {
+    i32 w = shift / 64, f = shift % 64;
+    if (w >= b->n) {
+        return 1;
     }
-    i32 w1 = (rsh - 1) / 64, f1 = (rsh - 1) % 64;
-    if (w1 < b->n) {
-        b1 = (i32)((b->d[w1] >> f1) & 1);
+    u64 v = b->d[w] >> f;
+    u64 rest = b->d[w] & ((1ull << f) - 1);
+    if (f && w + 1 < b->n) {
+        v |= b->d[w + 1] << (64 - f);
     }
-    frac_kind frac = (frac_kind)((b1 << 2) | (b2 << 1) | rest);
-    u64 v = 0;
-    i32 w = rsh / 64, f = rsh % 64;
-    if (w < b->n) {
-        u64 hi = w + 1 < b->n ? b->d[w + 1] : 0;
-        v = b->d[w] >> f;
-        if (f) {
-            v |= hi << (64 - f);
-        }
-        u64 over = f ? hi >> f : hi;
-        for (i32 i = w + 2; i < b->n; i++) {
-            over |= b->d[i];
-        }
-        if (over) {
-            v = UINT64_MAX;
-        }
+    for (i32 i = 0; i < w; i++) {
+        rest |= b->d[i];
     }
-    scaled out = { v, frac };
-    return out;
-}
-
-static i32
-cmp_wide(wide a, wide b) {
-    if (a.hi != b.hi) {
-        return a.hi < b.hi ? -1 : 1;
-    }
-    return a.lo < b.lo ? -1 : (a.lo > b.lo ? 1 : 0);
-}
-
-static frac_kind
-frac_of_ratio(const bn *r, const bn *den) {
-    if (unlikely(bn_is_zero(r))) {
-        return FRAC_ZERO;
-    }
-    bn two = *r;
-    bn_shl(&two, 1);
-    i32 c = bn_cmp(&two, den);
-    if (c == 0) {
-        return FRAC_HALF;
-    }
-    bn four = *r;
-    bn_shl(&four, 2);
-    if (c < 0) {
-        i32 q = bn_cmp(&four, den);
-        return q < 0 ? FRAC_UNDER_Q : (q == 0 ? FRAC_Q : FRAC_OVER_Q);
-    }
-    bn d3 = *den;
-    bn_mul_u64(&d3, 3);
-    i32 t = bn_cmp(&four, &d3);
-    return t < 0 ? FRAC_UNDER_TQ : (t == 0 ? FRAC_TQ : FRAC_OVER_TQ);
-}
-
-static frac_kind
-frac_of_u64(u64 rem, u64 div) {
-    if (unlikely(!rem)) {
-        return FRAC_ZERO;
-    }
-    u64 r2 = rem << 1;
-    if (r2 == div) {
-        return FRAC_HALF;
-    }
-    wide r4 = mul64(rem, 4);
-    if (r2 < div) {
-        i32 q = cmp_wide(r4, (wide) { 0, div });
-        return q < 0 ? FRAC_UNDER_Q : (q == 0 ? FRAC_Q : FRAC_OVER_Q);
-    }
-    i32 t = cmp_wide(r4, mul64(div, 3));
-    return t < 0 ? FRAC_UNDER_TQ : (t == 0 ? FRAC_TQ : FRAC_OVER_TQ);
-}
-
-static scaled
-shift2(u64 hi, u64 lo, i32 sh) {
-    if (sh >= 0) {
-        scaled out = { lo << sh, FRAC_ZERO };
-        return out;
-    }
-    i32 rsh = -sh;
-    u64 b1, b2, rest, v;
-    if (rsh >= 64) {
-        i32 f = rsh - 64;
-        v = f ? hi >> f : hi;
-        b1 = f ? (hi >> (f - 1)) & 1 : lo >> 63;
-        if (f >= 2) {
-            b2 = (hi >> (f - 2)) & 1;
-            rest = lo || (hi & (((u64)1 << (f - 2)) - 1));
-        } else {
-            b2 = (lo >> (f ? 63 : 62)) & 1;
-            rest = lo & ((f ? (u64)1 << 63 : (u64)1 << 62) - 1);
-        }
-    } else {
-        v = (lo >> rsh) | (hi << (64 - rsh));
-        b1 = (lo >> (rsh - 1)) & 1;
-        b2 = rsh > 1 ? (lo >> (rsh - 2)) & 1 : 0;
-        rest = rsh > 2 ? lo & (((u64)1 << (rsh - 2)) - 1) : 0;
-    }
-    frac_kind frac = (frac_kind)((b1 << 2) | (b2 << 1) | (rest != 0));
-    scaled out = { v, frac };
-    return out;
+    return v | (rest != 0);
 }
 
 static i32
@@ -722,134 +322,88 @@ mul_shift(u64 m, const u64 *mul, i32 j) {
     return sh ? ((s >> sh) | (t << (64 - sh))) : s;
 }
 
-static i32
-scale_fast(u64 m, i32 k, i32 s, scaled *out) {
+// Scale M * 10^s by 2^k. The low bit also records any discarded bits.
+// Shift the divisor before division so even long decimals need one quotient limb.
+static no_inline u64
+scale_slow(bn *M, i32 k, i32 s) {
+    i32 sh = k + s;
+    if (s >= 0) {
+        bn_mul_pow5(M, s);
+        // Here M or 5^s already needed more than one limb.
+        return shr_odd(M, -sh);
+    }
+    bn p;
+    i32 row = -s / POW5_U64_MAX;
+    p.n = pow5_off[row + 1] - pow5_off[row];
+    memcpy(p.d, pow5_limbs + pow5_off[row], (size_t)p.n * sizeof *p.d);
+    bn_mul_pow5(&p, -s % POW5_U64_MAX);
+    if (sh < 0) {
+        bn_shl(&p, -sh);
+    } else {
+        bn_shl(M, sh);
+    }
+    return div_odd(M, &p);
+}
+
+static u64
+scale(bn *M, i32 k, i32 s) {
+    if (unlikely(M->n != 1)) {
+        return scale_slow(M, k, s);
+    }
+    u64 m = M->d[0];
+    if ((u32)s <= POW5_U64_MAX) {
+        wide p = mul64(m, pow5_u64[s]);
+        i32 sh = k + s;
+        if (sh >= 0) {
+            return p.lo << sh;
+        }
+        i32 r = -sh;
+        if (r >= 64) {
+            r -= 64;
+            u64 rest = p.lo | (p.hi & ((1ull << r) - 1));
+            return (p.hi >> r) | (rest != 0);
+        }
+        return (p.lo >> r) | (p.hi << (64 - r)) | ((p.lo << (64 - r)) != 0);
+    }
+
+    // Compute one fewer bit and use the next 64 bits to detect a possible
+    // integer boundary. A 125-bit multiplier and at most 55 result bits
+    // leave more than 64 accurate fractional bits (j >= 71).
     const u64 *mul;
     i32 j;
     if (s >= 0) {
         mul = pow5_split[s];
-        j = 125 - pow5bits(s) - k - s;
+        j = 125 - pow5bits(s) - k - s + 1;
     } else {
-        i32 t = -s;
-        mul = pow5_recip[t];
-        j = pow5bits(t) + 124 - k + t;
+        mul = pow5_recip[-s];
+        j = pow5bits(-s) + 124 - k - s + 1;
     }
-    if (j < 65 || j > 190) {
-        return 0;
+    if (unlikely(j >= 192)) {
+        return 1;
     }
-    wide p0 = mul64(m, mul[0]);
-    wide p1 = mul64(m, mul[1]);
-    u64 mid = p0.hi + p1.lo;
-    u64 hi = p1.hi + (mid < p0.hi);
-    u64 v, f, st;
+    wide a = mul64(m, mul[0]);
+    wide b = mul64(m, mul[1]);
+    u64 mid = a.hi + b.lo;
+    u64 hi = b.hi + (mid < a.hi);
+    u64 v, f;
     if (j >= 128) {
         i32 r = j - 128;
         v = hi >> r;
         f = r ? (mid >> r) | (hi << (64 - r)) : mid;
-        st = p0.lo || (r && (mid & (((u64)1 << r) - 1)));
     } else {
         i32 r = j - 64;
-        v = r ? (mid >> r) | (hi << (64 - r)) : mid;
-        f = r ? (p0.lo >> r) | (mid << (64 - r)) : p0.lo;
-        st = r && (p0.lo & (((u64)1 << r) - 1));
+        v = (mid >> r) | (hi << (64 - r));
+        f = (a.lo >> r) | (mid << (64 - r));
     }
-    if (f > UINT64_MAX - 3) {
-        return 0;
-    }
-    u64 flo = f > 2 ? f - 2 : 0;
-    u64 fhi = f + (st ? 1 : 0) + 2;
-    u64 q = flo >> 62;
-    if (unlikely((fhi >> 62) != q || !(flo << 2))) {
-        return 0;
-    }
-    out->frac = (frac_kind)(1 + 2 * q);
-    out->v = v;
-    return 1;
-}
-
-static scaled
-scale_bn(const bn *M, i32 k, i32 s, pow5_cache *pc) {
-    if (s >= 0 && s <= POW5_U64_MAX && M->n == 1) {
-        wide p = mul64(M->d[0], pow5_u64[s]);
-        return shift2(p.hi, p.lo, k + s);
-    }
-    scaled fast;
-    if (M->n == 1 && scale_fast(M->d[0], k, s, &fast)) {
-        return fast;
-    }
-    if (s >= 0) {
-        const bn *p5 = pow5_at(pc, s);
-        bn a = *M;
-        bn_mul_limbs(&a, p5->d, p5->n);
-        i32 sh = k + s;
-        if (sh >= 0) {
-            bn_shl(&a, sh);
-            scaled out = { bn_to_u64(&a), FRAC_ZERO };
-            return out;
+    if (unlikely(f == 0 || f == UINT64_MAX)) {
+        // With an unshifted one-limb denominator, distinct fractions are
+        // at least 1/5^27 apart. The reciprocal is rounded upwards.
+        if (!f && s < 0 && s >= -POW5_U64_MAX && k + s >= 1) {
+            return v << 1;
         }
-        return bn_shr_frac(&a, -sh);
+        return scale_slow(M, k, s);
     }
-    i32 t = -s;
-    i32 adj = k - t;
-    if (likely(t <= POW5_U64_MAX && adj >= 0 && adj < 128 && M->n <= 2)) {
-        u64 w[3] = { M->d[0], M->n > 1 ? M->d[1] : 0, 0 };
-        i32 sh = adj;
-        if (unlikely(sh >= 64)) {
-            w[2] = w[1];
-            w[1] = w[0];
-            w[0] = 0;
-            sh -= 64;
-        }
-        if (sh) {
-            w[2] = (w[2] << sh) | (w[1] >> (64 - sh));
-            w[1] = (w[1] << sh) | (w[0] >> (64 - sh));
-            w[0] <<= sh;
-        }
-        u64 div = pow5_u64[t];
-        u64 rem = 0;
-        for (i32 i = (i32)COUNT(w) - 1; i >= 0; i--) {
-            qr d = div5(rem, w[i], t);
-            w[i] = d.q;
-            rem = d.r;
-        }
-        if (likely(!w[2])) {
-            scaled out = { w[1] ? UINT64_MAX : w[0], frac_of_u64(rem, div) };
-            return out;
-        }
-    }
-    const bn *den = pow5_at(pc, t);
-    if (adj >= 0) {
-        bn num = *M;
-        bn_shl(&num, adj);
-        bn q, rem;
-        divmod_pow5(&num, t, den, &q, &rem);
-        scaled out = { bn_to_u64(&q), frac_of_ratio(&rem, den) };
-        return out;
-    }
-    i32 z = -adj;
-    bn q5, r5;
-    divmod_pow5(M, t, den, &q5, &r5);
-    u64 qz = bn_shr_frac(&q5, z).v;
-    bn rz = q5;
-    {
-        i32 w = z / 64, f = z % 64;
-        if (w < rz.n) {
-            if (f) {
-                rz.d[w] &= (1ull << f) - 1;
-            }
-            for (i32 i = w + (f ? 1 : 0); i < rz.n; i++) {
-                rz.d[i] = 0;
-            }
-            bn_norm(&rz);
-        }
-    }
-    bn num = rz;
-    bn_mul_limbs(&num, den->d, den->n);
-    bn_add(&num, &r5);
-    bn dz = *den;
-    bn_shl(&dz, z);
-    scaled out = { qz, frac_of_ratio(&num, &dz) };
-    return out;
+    return (v << 1) | 1;
 }
 
 static i32
@@ -921,7 +475,7 @@ fmt_dec(u64 d, i32 e, char *out) {
     i32 n = dec_len(d);
     i32 exp10 = e + n - 1;
     i32 a = exp10 < 0 ? -exp10 : exp10;
-    i32 ed = dec_len((u64)a);
+    i32 ed = 1 + (a >= 10) + (a >= 100);
     i32 sci_len = n + (n > 1 ? 1 : 0) + 1 + (exp10 < 0 ? 1 : 0) + ed;
     i32 fixed_len;
     if (exp10 >= 0) {
@@ -1127,11 +681,9 @@ typedef struct {
 
 static i32
 digits8(const char *s, u64 *out) {
-    u64 v = get_word(s);
-    u64 x = v ^ 0x3030303030303030ull;
-    u64 bad = (x & 0xF0F0F0F0F0F0F0F0ull)
-            | (((x & 0x0F0F0F0F0F0F0F0Full) + 0x0606060606060606ull)
-               & 0x1010101010101010ull);
+    u64 x = get_word(s) ^ 0x3030303030303030ull;
+    // A valid byte is 0..9, so no carry can precede the first bad byte.
+    u64 bad = (x | (x + 0x0606060606060606ull)) & 0xF0F0F0F0F0F0F0F0ull;
     i32 p = 8;
     if (bad) {
 #if SNRT_HAS_CTZLL
@@ -1146,19 +698,37 @@ digits8(const char *s, u64 *out) {
             *out = 0;
             return 0;
         }
-        v = (v << (8 * (8 - p))) | (0x3030303030303030ull >> (8 * p));
+        x <<= 8 * (8 - p);
     }
-    x = (v - 0x3030303030303030ull) & 0x0F0F0F0F0F0F0F0Full;
     u64 q = ((x * 0x0A01ull) >> 8) & 0x00FF00FF00FF00FFull;
     u64 r = ((q * 0x00640001ull) >> 16) & 0x0000FFFF0000FFFFull;
     *out = (r * 0x271000000001ull) >> 32;
     return p;
 }
 
+static force_inline i32
+digits(const char *s, size_t n, u64 *out) {
+    if (n >= 8) {
+        return digits8(s, out);
+    }
+    u64 v = 0;
+    i32 p = 0;
+    while ((size_t)p < n) {
+        u64 d = (u64)(s[p] - '0');
+        if (d > 9) {
+            break;
+        }
+        v = v * 10 + d;
+        p++;
+    }
+    *out = v;
+    return p;
+}
+
 static no_inline numeral
 scan_numeral(const char *s, size_t cap, bn *m, size_t *end) {
     numeral out = {0};
-    bn_zero(m);
+    m->n = 0;
     *end = 0;
     size_t i = 0;
     if (i < cap && (s[i] == '+' || s[i] == '-')) {
@@ -1171,11 +741,10 @@ scan_numeral(const char *s, size_t cap, bn *m, size_t *end) {
     }
     u64 acc = 0;
     i32 held = 0;
-    i32 nd = 0;
+    i64 nd = 0;
     i32 sig = 0;
-    i32 started = 0;
-    i32 dropped = 0;
-    i32 dot_at = -1;
+    i64 dropped = 0;
+    i64 dot_at = -1;
     u64 exp = 0;
     i32 expneg = 0;
     for (;;) {
@@ -1184,50 +753,33 @@ scan_numeral(const char *s, size_t cap, bn *m, size_t *end) {
         }
         char c = s[i];
         if (likely(c >= '0' && c <= '9')) {
-            u64 v8;
-            i32 p = 0;
-            if (likely(i + 8 < cap && s[i + 1] >= '0' && s[i + 1] <= '9')) {
-                p = digits8(s + i, &v8);
+            u64 part;
+            i32 p = digits(s + i, cap - i, &part);
+            nd += p;
+            i += (size_t)p;
+            if (unlikely(sig + p > DIGITS_KEPT)) {
+                i32 drop = sig + p - DIGITS_KEPT;
+                dropped += drop;
+                if (drop == p) {
+                    out.sticky |= part != 0;
+                    continue;
+                }
+                out.sticky |= part % pow10_u64[drop] != 0;
+                part /= pow10_u64[drop];
+                p -= drop;
             }
-            if (likely(p && sig + p <= DIGITS_KEPT)) {
-                if (unlikely(held + p > POW10_U64_MAX)) {
-                    bn_mul_add(m, pow10_u64[held], acc);
-                    acc = 0;
-                    held = 0;
-                }
-                acc = acc * pow10_u64[p] + v8;
-                held += p;
-                nd += p;
-                if (likely(started)) {
-                    sig += p;
-                } else if (v8) {
-                    started = 1;
-                    sig = dec_len(v8);
-                }
-                i += (size_t)p;
-                continue;
+            if (unlikely(held + p > POW10_U64_MAX)) {
+                bn_mul_add(m, pow10_u64[held], acc);
+                acc = 0;
+                held = 0;
             }
-            u64 d = (u64)(c - '0');
-            nd++;
-            if (unlikely(sig == DIGITS_KEPT)) {
-                dropped++;
-                out.sticky |= d != 0;
-            } else {
-                if (unlikely(held == POW10_U64_MAX)) {
-                    bn_mul_add(m, pow10_u64[held], acc);
-                    acc = 0;
-                    held = 0;
-                }
-                acc = acc * 10 + d;
-                held++;
-                if (likely(started)) {
-                    sig++;
-                } else if (d) {
-                    started = 1;
-                    sig = 1;
-                }
+            acc = acc * pow10_u64[p] + part;
+            held += p;
+            if (sig || c != '0') {
+                sig += p;
+            } else if (part) {
+                sig = dec_len(part);
             }
-            i++;
         } else if (c == '.' && dot_at < 0) {
             dot_at = nd;
             i++;
@@ -1259,7 +811,7 @@ scan_numeral(const char *s, size_t cap, bn *m, size_t *end) {
     }
     bn_mul_add(m, pow10_u64[held], acc);
     out.ndigits = sig;
-    i64 q = (dot_at < 0 ? 0 : (i64)dot_at - nd)
+    i64 q = (dot_at < 0 ? 0 : dot_at - nd)
           + (expneg ? -(i64)exp : (i64)exp) + dropped;
     out.q = q > EXP_Q_LIM ? EXP_Q_LIM : q < -EXP_Q_LIM ? -EXP_Q_LIM : (i32)q;
     out.spec = SCAN_FINITE;
@@ -1272,30 +824,6 @@ typedef enum {
     FMT_FN,     // e4m3fn saturates and has one nan pattern
     FMT_FINITE  // e2m1 is finite only and saturates
 } fmt_kind;
-
-static u64
-round_even(scaled s, i32 sticky) {
-    if (sticky && s.frac == FRAC_HALF) {
-        s.frac = FRAC_UNDER_TQ;
-    }
-    return s.v + (s.frac > FRAC_HALF || (s.frac == FRAC_HALF && (s.v & 1)));
-}
-
-static scaled
-scaled_halve(scaled s) {
-    static const frac_kind even[8] = {
-        FRAC_ZERO, FRAC_UNDER_Q, FRAC_UNDER_Q, FRAC_UNDER_Q,
-        FRAC_Q, FRAC_OVER_Q, FRAC_OVER_Q, FRAC_OVER_Q
-    };
-    static const frac_kind odd[8] = {
-        FRAC_HALF, FRAC_UNDER_TQ, FRAC_UNDER_TQ, FRAC_UNDER_TQ,
-        FRAC_TQ, FRAC_OVER_TQ, FRAC_OVER_TQ, FRAC_OVER_TQ
-    };
-    u64 o = s.v & 1;
-    s.v >>= 1;
-    s.frac = o ? odd[s.frac] : even[s.frac];
-    return s;
-}
 
 static u64
 max_finite_bits(u64 sign, i32 ebits, i32 sbits, fmt_kind kind) {
@@ -1336,28 +864,6 @@ special_bits(scan_kind spec, u64 sign, i32 ebits, i32 sbits, fmt_kind kind) {
 }
 
 static force_inline u64
-compose_float(u64 sign, u64 m, i32 k, i32 ebits, i32 sbits, i32 bias, fmt_kind kind) {
-    i32 k_sub = 1 - bias - sbits;
-    u64 signb = sign << (ebits + sbits);
-    u64 smask = (1ull << sbits) - 1;
-    u64 emaxf = (1ull << ebits) - 1;
-    u64 max_e_f = kind == FMT_IEEE ? emaxf - 1 : emaxf;
-    if (likely(m >= (1ull << sbits))) {
-        u64 e_f = (u64)(k - k_sub + 1);
-        u64 frac = m - (1ull << sbits);
-        i32 over = e_f > max_e_f;
-        if (unlikely(kind == FMT_FN && e_f == max_e_f && frac == smask)) {
-            over = 1;
-        }
-        if (unlikely(over)) {
-            return overflow_bits(sign, ebits, sbits, kind);
-        }
-        return signb | (e_f << sbits) | frac;
-    }
-    return signb | m;
-}
-
-static force_inline u64
 parse_float(const char *s, size_t cap, size_t *end, i32 strict, i32 ebits,
             i32 sbits, i32 bias, fmt_kind kind) {
     bn M;
@@ -1373,41 +879,28 @@ parse_float(const char *s, size_t cap, size_t *end, i32 strict, i32 ebits,
     if (unlikely(num.spec != SCAN_FINITE)) {
         return special_bits(num.spec, num.sign, ebits, sbits, kind);
     }
-    if (unlikely(bn_is_zero(&M))) {
+    if (unlikely(!M.n || num.q + num.ndigits <= EXP_UNDERFLOW)) {
         return signb;
     }
-    if (unlikely(num.q > EXP_OVERFLOW)) {
+    if (unlikely(num.q + num.ndigits > EXP_OVERFLOW + 1)) {
         return overflow_bits(num.sign, ebits, sbits, kind);
     }
-    if (unlikely(num.q + num.ndigits <= EXP_UNDERFLOW)) {
-        return signb;
-    }
-    i32 p = sbits + 1;
-    i32 k_sub = 1 - bias - sbits;
-    i32 emin_val = 1 - bias;
     i32 E = bn_bitlen(&M) - 1 + log2pow10(num.q);
-    pow5_cache pc;
-    pc.q = -1;
-    if (E >= emin_val) {
-        scaled sc = scale_bn(&M, p - 1 - E, num.q, &pc);
-        u64 Rhi = round_even(scaled_halve(sc), num.sticky);
-        u64 Rlo = round_even(sc, num.sticky);
-        i32 up = sc.v >= (1ull << p);
-        u64 R = up ? Rhi : Rlo;
-        E += up;
-        if (unlikely(R >= (1ull << p))) {
-            return compose_float(num.sign, 1ull << (p - 1),
-                                 E + 1 - (p - 1), ebits, sbits, bias, kind);
-        }
-        return compose_float(num.sign, R, E - (p - 1), ebits, sbits,
-                             bias, kind);
+    if (E < 1 - bias) {
+        E = 1 - bias;
     }
-    scaled sc = scale_bn(&M, -k_sub, num.q, &pc);
-    u64 R = round_even(sc, num.sticky);
-    if (unlikely(!R)) {
-        return signb;
-    }
-    return compose_float(num.sign, R, k_sub, ebits, sbits, bias, kind);
+    // The sum of the two floored logs can be one low. Keep a guard
+    // and a sticky bit through normalization, then round once to even.
+    u64 v = scale(&M, sbits + 2 - E, num.q) | num.sticky;
+    i32 up = (i32)(v >> (sbits + 3));
+    v = (v >> up) | (v & 1);
+    E += up;
+    u64 m = (v + 1 + ((v >> 2) & 1)) >> 2;
+    // At the minimum exponent the base is zero, so m also encodes
+    // subnormals directly. Addition lets a rounding carry advance E.
+    u64 bits = ((u64)(E + bias - 1) << sbits) + m;
+    u64 limit = overflow_bits(0, ebits, sbits, kind);
+    return signb | (bits > limit ? limit : bits);
 }
 
 static no_inline u64
@@ -1540,12 +1033,35 @@ to_bf16(const char *s) {
                              BF16_BIAS, FMT_IEEE);
 }
 
-b32
+// Keep the tiny table lookups within a single instruction cache line.
+#if __has_attribute(aligned)
+#define word_align __attribute__((aligned(32)))
+#else
+#define word_align
+#endif
+
+word_align b32
 from_e5m2(e5m2 bits) {
     b32 r;
     put_word(r.b, e5m2_word[bits]);
     return r;
 }
+
+word_align b32
+from_e4m3(e4m3 bits) {
+    b32 r;
+    put_word(r.b, e4m3_word[bits]);
+    return r;
+}
+
+word_align b32
+from_e2m1(e2m1 bits) {
+    b32 r;
+    put_word(r.b, e2m1_word[bits & 15]);
+    return r;
+}
+
+#undef word_align
 
 e5m2
 scan_e5m2(const char *s, size_t n, size_t *consumed) {
@@ -1559,15 +1075,6 @@ to_e5m2(const char *s) {
                              E5M2_BIAS, FMT_IEEE);
 }
 
-b32
-from_e4m3(e4m3 bits) {
-    b32 r;
-    u64 i = bits & 0x7f;
-    u64 neg = bits >> 7;
-    memcpy(r.b, e4m3_row + 1 + E4M3_ROW * i - neg, 8);
-    return r;
-}
-
 e4m3
 scan_e4m3(const char *s, size_t n, size_t *consumed) {
     return (e4m3)parse_any(s, n, consumed, E4M3_EBITS, E4M3_SBITS,
@@ -1578,23 +1085,6 @@ e4m3
 to_e4m3(const char *s) {
     return (e4m3)parse_float(s, strlen(s), NULL, 1, E4M3_EBITS, E4M3_SBITS,
                              E4M3_BIAS, FMT_FN);
-}
-
-b32
-from_e2m1(e2m1 bits) {
-    b32 r;
-    u64 x = bits & ((1 << (E2M1_EBITS + E2M1_SBITS + 1)) - 1);
-    u64 expf = (x >> E2M1_SBITS) & ((1 << E2M1_EBITS) - 1);
-    u64 h = expf ? (2 + (x & 1)) << (expf - 1) : x & 1;
-    u64 w = '0' + (h >> 1);
-    if (h & 1) {
-        w |= (u64)'.' << 8 | (u64)'5' << 16;
-    }
-    if (x >> (E2M1_EBITS + E2M1_SBITS)) {
-        w = (w << 8) | '-';
-    }
-    put_word(r.b, w);
-    return r;
 }
 
 e2m1
@@ -1616,17 +1106,7 @@ fmt_u64(u64 v, char *out) {
     out[n] = '\0';
 }
 
-static force_inline u64
-mag_step(u64 v, u64 d) {
-    u64 nv = v * 10 + d;
-    if (unlikely(v > (UINT64_MAX - 9) / 10)) {
-        nv = v == UINT64_MAX / 10 && d <= 5 ? nv : UINT64_MAX;
-    }
-    return nv;
-}
-
 typedef struct {
-    i32 ok;
     i32 neg;
     u64 mag;
 } signmag;
@@ -1634,52 +1114,27 @@ typedef struct {
 static force_inline signmag
 scan_mag(const char *s, size_t cap, size_t *end) {
     signmag out = {0};
-    *end = 0;
-    size_t i = 0;
-    i32 sign = 0;
-    if (i < cap) {
-        char c = s[i];
-        sign = (c == '+') | (c == '-');
-        out.neg = c == '-';
-    }
-    i += (size_t)sign;
-    u64 v = 0;
-    i32 nd = 0;
-    for (; i < cap && s[i]; ) {
-        u64 v8;
-        i32 p = 0;
-        if (likely(i + 8 < cap && s[i + 1] >= '0' && s[i + 1] <= '9')) {
-            p = digits8(s + i, &v8);
-        }
-        if (likely(p == 8)) {
-            wide t = mul64(v, pow10_u64[8]);
-            t.lo += v8;
-            t.hi += t.lo < v8;
-            v = t.hi ? UINT64_MAX : t.lo;
-            nd += 8;
-            i += 8;
-        } else if (p) {
-            for (i32 k = 0; k < p; k++) {
-                v = mag_step(v, (u64)(s[i] - '0'));
-                nd++;
-                i++;
-            }
-        } else {
-            u64 d = (u64)(s[i] - '0');
-            if (unlikely(d > 9)) {
-                break;
-            }
-            v = mag_step(v, d);
-            nd++;
-            i++;
-        }
-    }
-    if (unlikely(!nd)) {
+    if (!cap) {
+        *end = 0;
         return out;
     }
+    out.neg = s[0] == '-';
+    size_t start = (s[0] == '+') | out.neg;
+    size_t i = start;
+    u64 v;
+    i32 p = digits(s + i, cap - i, &v);
+    i += (size_t)p;
+    while (p == 8 && i < cap) {
+        u64 part;
+        p = digits(s + i, cap - i, &part);
+        wide t = mul64(v, pow10_u64[p]);
+        t.lo += part;
+        t.hi += t.lo < part;
+        v = t.hi ? UINT64_MAX : t.lo;
+        i += (size_t)p;
+    }
     out.mag = v;
-    *end = i;
-    out.ok = 1;
+    *end = i == start ? 0 : i;
     return out;
 }
 
@@ -1696,7 +1151,7 @@ fmt_i64(i64 v, char *out) {
 }
 
 static force_inline i64
-scan_int(const char *s, size_t cap, size_t *end, i32 strict, i64 lo, i64 hi) {
+scan_int(const char *s, size_t cap, size_t *end, i32 strict, u64 hi) {
     size_t e;
     signmag sm = scan_mag(s, cap, &e);
     if (end) {
@@ -1705,10 +1160,7 @@ scan_int(const char *s, size_t cap, size_t *end, i32 strict, i64 lo, i64 hi) {
     if (strict && e != cap) {
         return 0;
     }
-    if (!sm.ok) {
-        return 0;
-    }
-    u64 lim = sm.neg ? mag_u64(lo) : (u64)hi;
+    u64 lim = hi + (u64)sm.neg;
     u64 v = sm.mag > lim ? lim : sm.mag;
     return sm.neg ? (i64)((u64)0 - v) : (i64)v;
 }
@@ -1723,10 +1175,8 @@ scan_uint(const char *s, size_t cap, size_t *end, i32 strict, u64 hi) {
     if (strict && e != cap) {
         return 0;
     }
-    if (!sm.ok || (sm.neg && sm.mag)) {
-        return 0;
-    }
-    return sm.mag > hi ? hi : sm.mag;
+    u64 v = sm.mag > hi ? hi : sm.mag;
+    return sm.neg ? 0 : v;
 }
 
 static no_inline u64
@@ -1735,8 +1185,8 @@ scan_uint_any(const char *s, size_t cap, size_t *end, u64 hi) {
 }
 
 static no_inline i64
-scan_int_any(const char *s, size_t cap, size_t *end, i64 lo, i64 hi) {
-    return scan_int(s, cap, end, 0, lo, hi);
+scan_int_any(const char *s, size_t cap, size_t *end, u64 hi) {
+    return scan_int(s, cap, end, 0, hi);
 }
 
 b32
@@ -1765,12 +1215,12 @@ from_i8(i8 v) {
 
 i8
 scan_i8(const char *s, size_t n, size_t *consumed) {
-    return (i8)scan_int_any(s, n, consumed, INT8_MIN, INT8_MAX);
+    return (i8)scan_int_any(s, n, consumed, INT8_MAX);
 }
 
 i8
 to_i8(const char *s) {
-    return (i8)scan_int(s, strlen(s), NULL, 1, INT8_MIN, INT8_MAX);
+    return (i8)scan_int(s, strlen(s), NULL, 1, INT8_MAX);
 }
 
 b32
@@ -1799,12 +1249,12 @@ from_i16(i16 v) {
 
 i16
 scan_i16(const char *s, size_t n, size_t *consumed) {
-    return (i16)scan_int_any(s, n, consumed, INT16_MIN, INT16_MAX);
+    return (i16)scan_int_any(s, n, consumed, INT16_MAX);
 }
 
 i16
 to_i16(const char *s) {
-    return (i16)scan_int(s, strlen(s), NULL, 1, INT16_MIN, INT16_MAX);
+    return (i16)scan_int(s, strlen(s), NULL, 1, INT16_MAX);
 }
 
 b32
@@ -1833,12 +1283,12 @@ from_i32(i32 v) {
 
 i32
 scan_i32(const char *s, size_t n, size_t *consumed) {
-    return (i32)scan_int_any(s, n, consumed, INT32_MIN, INT32_MAX);
+    return (i32)scan_int_any(s, n, consumed, INT32_MAX);
 }
 
 i32
 to_i32(const char *s) {
-    return (i32)scan_int(s, strlen(s), NULL, 1, INT32_MIN, INT32_MAX);
+    return (i32)scan_int(s, strlen(s), NULL, 1, INT32_MAX);
 }
 
 b32
@@ -1867,10 +1317,10 @@ from_i64(i64 v) {
 
 i64
 scan_i64(const char *s, size_t n, size_t *consumed) {
-    return scan_int_any(s, n, consumed, INT64_MIN, INT64_MAX);
+    return scan_int_any(s, n, consumed, INT64_MAX);
 }
 
 i64
 to_i64(const char *s) {
-    return scan_int(s, strlen(s), NULL, 1, INT64_MIN, INT64_MAX);
+    return scan_int(s, strlen(s), NULL, 1, INT64_MAX);
 }

@@ -663,5 +663,5 @@ main(void) {
     rt_f64();
     rt_nan();
     printf("%d failures: %s\n", fails, fails ? "FAIL" : "PASS");
-    return fails;
+    return fails != 0;
 }

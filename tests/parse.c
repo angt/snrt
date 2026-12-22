@@ -307,6 +307,44 @@ p_e2m1(void) {
     printf("e2m1 %llu spellings\n", (unsigned long long)(nchk - start));
 }
 
+// A low exponent estimate can put a normal input on the subnormal path.
+// Rounding the largest significand must still carry into the next exponent.
+static void
+p_carry(void) {
+    u64 start = nchk;
+    chk("e2m1", "1.75", to_e2m1("1.75"), 4);
+    chk("e2m1", "below", to_e2m1("1.7499999999999"), 3);
+    chk("e2m1", "tie", to_e2m1("1.7500000000000"), 4);
+    chk("e2m1", "above", to_e2m1("-1.7500000000001"), 12);
+    chk("e4m3", "tie", to_e4m3("302734375000000000000000000e-28"), 0x10);
+    chk("e5m2", "tie", to_e5m2("1144409179687500000e-22"), 0x08);
+    chk("bf16", "tie", to_bf16("2346396926836675455359470197345966958458351951213034"
+                              "076136609851204184451489709317684173583984375000000000000e-146"), 0x100);
+    size_t n;
+    e2m1 v = scan_e2m1("1.7500000000000,", 16, &n);
+    chk("scan_e2m1", "tie", v, 4);
+    chk("scan_e2m1", "length", n, 15);
+    printf("rounding carry %llu\n", (unsigned long long)(nchk - start));
+}
+
+static void
+p_tail(void) {
+    u64 start = nchk;
+    char buf[800] = "1.00000000000000011102230246251565404236316680908203125";
+    size_t n = strlen(buf);
+    memset(buf + n, '0', sizeof buf - n);
+    buf[sizeof buf - 1] = 0;
+    chk("f64", "halfway", f64_bits(to_f64(buf)), 0x3ff0000000000000ull);
+    buf[sizeof buf - 2] = '1';
+    chk("f64", "sticky", f64_bits(to_f64(buf)), 0x3ff0000000000001ull);
+    // 5e-324 with the largest power of five used by the parser.
+    memset(buf, '0', 768);
+    buf[0] = '5';
+    strcpy(buf + 768, "e-1091");
+    chk("f64", "min subnormal", f64_bits(to_f64(buf)), 1);
+    printf("long decimal %llu\n", (unsigned long long)(nchk - start));
+}
+
 static void
 p_u8(void) {
     u64 start = nchk;
@@ -639,6 +677,8 @@ p_scan_buf(void) {
     u64 start = nchk;
     static const char *ts[] = {
         "1.5", "1.5xy", "inf", "nan", "", "x", "1e+", "123", "1.5.5", "-1",
+        "1234567", "12345678", "123456789", "1234567890123456",
+        "12345678,1234567", "18446744073709551616",
     };
     for (u32 i = 0; i < COUNT(ts); i++) {
         size_t n = strlen(ts[i]);
@@ -826,11 +866,13 @@ main(void) {
     p_u64();
     p_i64();
     p_f64();
+    p_carry();
+    p_tail();
     p_scan_table();
     p_scan_prop();
     p_scan_buf();
     p_scan_rt();
     p_scan_wide();
     printf("%d failures: %s\n", fails, fails ? "FAIL" : "PASS");
-    return fails;
+    return fails != 0;
 }

@@ -20,36 +20,23 @@ typedef enum {
     KIND_FINITE    // e2m1 is finite only and saturates
 } fmt_kind;
 
-typedef enum {
-    SHAPE_NONE,    // no text table
-    SHAPE_WORDS,   // one 8-byte word per pattern
-    SHAPE_ROWS     // 7-byte magnitude rows with '-' sign pads
-} text_shape;
-
 static const struct {
     const char *name;
     int ebits, sbits;
     fmt_kind kind;
-    text_shape shape;
 } formats[] = {
-    { "F64",  11, 52, KIND_IEEE,   SHAPE_NONE  },  // IEEE binary64
-    { "F32",   8, 23, KIND_IEEE,   SHAPE_NONE  },  // IEEE binary32
-    { "F16",   5, 10, KIND_IEEE,   SHAPE_NONE  },  // IEEE binary16
-    { "BF16",  8,  7, KIND_IEEE,   SHAPE_NONE  },  // bfloat16
-    { "E5M2",  5,  2, KIND_IEEE,   SHAPE_WORDS },  // OCP float8 e5m2
-    { "E4M3",  4,  3, KIND_FN,     SHAPE_ROWS  },  // OCP float8 e4m3fn
-    { "E2M1",  2,  1, KIND_FINITE, SHAPE_NONE  },  // OCP float4 e2m1
+    { "F64",  11, 52, KIND_IEEE   },  // IEEE binary64
+    { "F32",   8, 23, KIND_IEEE   },  // IEEE binary32
+    { "F16",   5, 10, KIND_IEEE   },  // IEEE binary16
+    { "BF16",  8,  7, KIND_IEEE   },  // bfloat16
+    { "E5M2",  5,  2, KIND_IEEE   },  // OCP float8 e5m2
+    { "E4M3",  4,  3, KIND_FN     },  // OCP float8 e4m3fn
+    { "E2M1",  2,  1, KIND_FINITE },  // OCP float4 e2m1
 };
 
 enum { NFORMATS = (int)COUNT(formats) };
 
-enum {
-    POW5_MAX = 399,
-    MAX_STRUCT_CHARS = 32,
-    GUARD_SLACK = 8
-};
-
-enum { BIG_MAX = 48 }; // 5^399 is 29 digits, with room to spare
+enum { BIG_MAX = 80 }; // 5^1091 needs 80 32-bit limbs.
 
 typedef struct {
     uint32_t d[BIG_MAX];
@@ -161,15 +148,6 @@ big_bits_at(const big *b, int s, uint64_t *hi, uint64_t *lo) {
     }
     *hi = h;
     *lo = l;
-}
-
-static int
-pow5_limbs(int rows) {
-    big p = { .d = { 1 }, .n = 1 };
-    for (int q = 0; q < rows; q++) {
-        big_mul_small(&p, 5);
-    }
-    return (p.n + 1) / 2;
 }
 
 static unsigned
@@ -440,15 +418,10 @@ main(void) {
     }
     int pow5_t_max = digits_kept - exp_underflow - 1;
 
-    must(POW5_MAX >= (unsigned)-exp_underflow + MAX_STRUCT_CHARS + GUARD_SLACK,
-         "POW5_MAX does not cover the scaling bounds in snrt.c");
-    must(exp_overflow < (unsigned)POW5_MAX,
-         "POW5_MAX does not cover the s side of scale_bn");
-
     unsigned pow5_u64_max = max_pow_u64(5);
     unsigned pow10_u64_max = max_pow_u64(10);
     int pow5_row_max = -exp_underflow + (int)pow10_u64_max + 1;
-    int limbs = pow5_limbs(pow5_row_max);
+    int rows = pow5_t_max / (int)pow5_u64_max + 1;
 
     FILE *f = fopen("consts.h", "w");
     must(f != NULL, "cannot create consts.h");
@@ -475,9 +448,7 @@ main(void) {
     fprintf(f, "enum {"                     "\n"
                "    POW5_U64_MAX    = %u,"  "\n"
                "    POW5_ROW_MAX    = %d,"  "\n"
-               "    POW5_MAX        = %d,"  "\n"
                "    POW5_T_MAX      = %d,"  "\n"
-               "    POW5_LIMBS      = %d,"  "\n"
                "    POW10_U64_MAX   = %u,"  "\n"
                "    DIGITS_KEPT     = %d,"  "\n"
                "    DEC_DIGITS_MAX  = %u,"  "\n"
@@ -490,7 +461,7 @@ main(void) {
                "    LOG2_10_Q29     = %u,"  "\n"
                "};"                         "\n"
                                             "\n",
-            pow5_u64_max, pow5_row_max, POW5_MAX, pow5_t_max, limbs,
+            pow5_u64_max, pow5_row_max, pow5_t_max,
             pow10_u64_max,
             digits_kept, digits_max, digits_max + 1, exp_overflow,
             exp_underflow, log10_2_q18, log10_5_q20, log2_5_q19,
@@ -523,66 +494,33 @@ main(void) {
     fprintf(f, "};\n\n");
 
     for (int fi = 0; fi < NFORMATS; fi++) {
-        if (formats[fi].shape == SHAPE_NONE) {
+        int width = formats[fi].ebits + formats[fi].sbits + 1;
+        if (width > 8) {
             continue;
         }
-        int width = formats[fi].ebits + formats[fi].sbits + 1;
         unsigned npat = 1u << width;
         const char *tag = formats[fi].name;
         char name[16];
         downcase_name(tag, name);
-        char rows[256][40];
+        fprintf(f, "static const uint64_t %s_word[%u] = {\n", name, npat);
         for (unsigned u = 0; u < npat; u++) {
+            char text[40];
             pattern_text(formats[fi].ebits, formats[fi].sbits,
-                         formats[fi].kind, u, rows[u]);
-        }
-        if (formats[fi].shape == SHAPE_WORDS) {
-            unsigned wmax = 0;
-            for (unsigned u = 0; u < npat; u++) {
-                unsigned len = (unsigned)strlen(rows[u]);
-                if (len > wmax) {
-                    wmax = len;
-                }
+                         formats[fi].kind, u, text);
+            unsigned len = (unsigned)strlen(text);
+            must(len <= 7, "a text does not fit an 8-byte word");
+            uint64_t w = 0;
+            for (unsigned k = 0; k < len; k++) {
+                w |= (uint64_t)(unsigned char)text[k] << (8 * k);
             }
-            must(wmax <= 7, "a text does not fit an 8-byte word row");
-            fprintf(f, "static const uint64_t %s_word[%u] = {\n", name, npat);
-            for (unsigned u = 0; u < npat; u++) {
-                uint64_t w = 0;
-                unsigned len = (unsigned)strlen(rows[u]);
-                for (unsigned k = 0; k <= len; k++) {
-                    w |= (uint64_t)(unsigned char)rows[u][k] << (8 * k);
-                }
-                fprintf(f, "    0x%016llxull,\n", (unsigned long long)w);
-            }
-            fprintf(f, "};\n\n");
-            continue;
+            fprintf(f, "    0x%016llxull,\n", (unsigned long long)w);
         }
-        unsigned half = npat / 2;
-        for (unsigned i = 0; i < half; i++) {
-            must(strlen(rows[i]) <= 5, "a text does not fit a 7-byte row");
-            must(rows[i + half][0] == '-' &&
-                 strcmp(rows[i + half] + 1, rows[i]) == 0, "texts are not sign-symmetric");
-        }
-        fprintf(f, "enum {"            "\n"
-                   "    %s_ROW = 7,"   "\n"
-                   "};"                "\n"
-                                       "\n",
-                tag);
-        fprintf(f, "static const uint8_t %s_row[%u] = {\n", name, 1 + half * 7 + 1);
-        fprintf(f, "    0x2d,\n");
-        for (unsigned i = 0; i < half; i++) {
-            unsigned len = (unsigned)strlen(rows[i]);
-            fprintf(f, "   ");
-            for (unsigned k = 0; k < 7; k++) {
-                fprintf(f, " 0x%02x,", k < len ? (unsigned char)rows[i][k] : k == len ? 0 : 0x2d);
-            }
-            fprintf(f, "\n");
-        }
-        fprintf(f, "    0x2d,\n};\n\n");
+        fprintf(f, "};\n\n");
     }
     big p = { .d = { 1 }, .n = 1 };
 
-    static unsigned off_buf[POW5_MAX + 2];
+    unsigned off_buf[BIG_MAX];
+    must(rows + 1 <= (int)COUNT(off_buf), "too many powers of five");
     int pack_n = 0;
     int col = 0;
 
@@ -597,10 +535,10 @@ main(void) {
     fprintf(f, "};\n\n");
 
     fprintf(f, "static const uint64_t pow5_limbs[] = {\n");
-    for (int q = 0; q <= pow5_row_max; q++) {
+    // Each row is 5^(q * POW5_U64_MAX). At most one multiply fills the gap.
+    for (int q = 0; q < rows; q++) {
         off_buf[q] = (unsigned)pack_n;
         int row = (p.n + 1) / 2;
-        must(row <= limbs, "a pow5 row is wider than POW5_LIMBS");
         for (int i = 0; i < row; i++) {
             uint64_t lo = (2 * i < p.n) ? p.d[2 * i] : 0;
             uint64_t hi = (2 * i + 1 < p.n) ? p.d[2 * i + 1] : 0;
@@ -614,19 +552,23 @@ main(void) {
                 fprintf(f, "\n");
             }
         }
-        big_mul_small(&p, 5);
+        if (q + 1 < rows) {
+            for (unsigned j = 0; j < pow5_u64_max; j++) {
+                big_mul_small(&p, 5);
+            }
+        }
     }
     if (col) {
         fprintf(f, "\n");
     }
     fprintf(f, "};\n\n");
-    off_buf[pow5_row_max + 1] = (unsigned)pack_n;
+    off_buf[rows] = (unsigned)pack_n;
     must(pack_n <= 0xFFFF, "a packed pow5 offset does not fit u16");
 
-    fprintf(f, "static const uint16_t pow5_off[POW5_ROW_MAX + 2] = {\n");
-    for (int i = 0; i <= pow5_row_max + 1; i += 12) {
+    fprintf(f, "static const uint16_t pow5_off[] = {\n");
+    for (int i = 0; i <= rows; i += 12) {
         fprintf(f, "   ");
-        for (int j = i; j <= pow5_row_max + 1 && j < i + 12; j++) {
+        for (int j = i; j <= rows && j < i + 12; j++) {
             fprintf(f, " %u,", off_buf[j]);
         }
         fprintf(f, "\n");
